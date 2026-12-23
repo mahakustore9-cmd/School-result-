@@ -1,0 +1,6 @@
+{
+  "name": "Apex School Portal - Result & Academic System",
+  "description": "Official School Result, Timetable, Notice Board, and Academic Management Portal with secure Google Sheets Apps Script integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
