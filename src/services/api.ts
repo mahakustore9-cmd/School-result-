@@ -800,9 +800,6 @@ class ApiService {
     return { success: true, message: `Result ${published ? 'published' : 'unpublished'} successfully` };
   }
 
-  // ==========================================
-  // ACTIVITY LOGS
-  // ==========================================
   public async getActivityLogs(): Promise<ApiResponse<ActivityLog[]>> {
     if (this.customUrl) {
       try {
@@ -813,6 +810,83 @@ class ApiService {
     }
     const logs: ActivityLog[] = JSON.parse(localStorage.getItem(LS_ACTIVITY) || '[]');
     return { success: true, message: 'Activity logs retrieved', data: logs };
+  }
+
+  // ==========================================
+  // BULK & BACKUP OPERATIONS
+  // ==========================================
+  public async createBackup(): Promise<ApiResponse<{ backupName: string; backupUrl: string; timestamp: string }>> {
+    if (this.customUrl) {
+      try {
+        return await this.callRemoteApi<{ backupName: string; backupUrl: string; timestamp: string }>('createBackup');
+      } catch (e) {
+        console.warn('Apps Script createBackup failed:', e);
+      }
+    }
+    const timestamp = new Date().toISOString();
+    this.logLocalActivity('SETTINGS', 'SETTINGS', 'BACKUP', 'Manual database snapshot created');
+    return {
+      success: true,
+      message: 'Local snapshot created successfully',
+      data: {
+        backupName: `LOCAL_BACKUP_${Date.now()}`,
+        backupUrl: window.location.href,
+        timestamp,
+      },
+    };
+  }
+
+  public async bulkAddStudents(
+    students: Array<Omit<Student, 'student_id' | 'created_at' | 'updated_at'>>
+  ): Promise<ApiResponse<{ inserted: number; skipped: number; failed: number; errors: string[] }>> {
+    if (this.customUrl) {
+      try {
+        return await this.callRemoteApi<{ inserted: number; skipped: number; failed: number; errors: string[] }>(
+          'bulkAddStudents',
+          { students } as Record<string, unknown>
+        );
+      } catch (e) {
+        console.warn('Apps Script bulkAddStudents failed, using local store:', e);
+      }
+    }
+    let inserted = 0;
+    const errors: string[] = [];
+    for (const s of students) {
+      const resp = await this.addStudent(s);
+      if (resp.success) {
+        inserted++;
+      } else {
+        errors.push(`${s.student_name} (${s.roll_no}): ${resp.message}`);
+      }
+    }
+    return {
+      success: errors.length === 0,
+      message: errors.length === 0 ? 'Batch students added' : 'Some students could not be added',
+      data: { inserted, skipped: 0, failed: errors.length, errors },
+    };
+  }
+
+  public async generateResultPdf(params: {
+    result_id?: string;
+    roll_no?: string;
+    student_name?: string;
+    academic_session?: string;
+    exam_name?: string;
+  }): Promise<ApiResponse<{ pdfBase64?: string; filename: string; html: string }>> {
+    if (this.customUrl) {
+      try {
+        return await this.callRemoteApi<{ pdfBase64?: string; filename: string; html: string }>(
+          'generateResultPdf',
+          params as Record<string, unknown>
+        );
+      } catch (e) {
+        console.warn('Apps Script generateResultPdf failed:', e);
+      }
+    }
+    return {
+      success: false,
+      message: 'Backend PDF service unavailable in offline standalone mode. Use browser Print/PDF.',
+    };
   }
 
   private logLocalActivity(

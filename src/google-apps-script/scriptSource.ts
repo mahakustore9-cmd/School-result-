@@ -8,6 +8,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * APEX SCHOOL MANAGEMENT & RESULT SYSTEM - GOOGLE APPS SCRIPT BACKEND
  * ============================================================================
  * Production-ready Web App API and automatic spreadsheet database initializer.
+ * Optimized for ~700 Students, High Concurrency, Fast Response, & Zero Slop.
  * 
  * INSTRUCTIONS:
  * 1. Open your Google Spreadsheet (e.g. at sheets.google.com).
@@ -17,9 +18,9 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  *    (Click "Review Permissions" -> Choose your account -> "Advanced" -> "Go to Apex School Database" -> "Allow").
  * 5. Click "Deploy" -> "New deployment":
  *    - Click the Gear icon -> Select "Web app"
- *    - Description: "School System API V1"
+ *    - Description: "School System Production API"
  *    - Execute as: "Me"
- *    - Who has access: "Anyone" (Critical so students can search results without Google login!)
+ *    - Who has access: "Anyone" (Critical so public students can search results without Google login!)
  * 6. Copy the Web App URL and paste it into the School Portal Admin Settings.
  * ============================================================================
  */
@@ -33,17 +34,30 @@ var SPREADSHEET_ID = "";
 var DEFAULT_ADMIN_USER = "admin";
 var DEFAULT_ADMIN_PASS = "School@2025";
 var TOKEN_EXPIRY_HOURS = 24;
+var LOCK_TIMEOUT_MS = 10000; // 10 seconds concurrency lock timeout
+
+// Request-level memory cache (prevents duplicate SpreadsheetApp calls within one execution)
+var _REQ_CACHE = {
+  ss: null,
+  sheets: {},
+  settings: null,
+  activeSession: null
+};
 
 /**
  * Safe spreadsheet accessor: works for both container-bound and standalone scripts.
+ * Memoized per execution to prevent repeated openById/getActive calls.
  */
 function getSpreadsheet() {
+  if (_REQ_CACHE.ss) return _REQ_CACHE.ss;
   if (SPREADSHEET_ID && SPREADSHEET_ID.trim() !== "") {
     var raw = SPREADSHEET_ID.trim();
     if (raw.indexOf("https://") === 0) {
-      return SpreadsheetApp.openByUrl(raw);
+      _REQ_CACHE.ss = SpreadsheetApp.openByUrl(raw);
+    } else {
+      _REQ_CACHE.ss = SpreadsheetApp.openById(raw);
     }
-    return SpreadsheetApp.openById(raw);
+    return _REQ_CACHE.ss;
   }
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!ss) {
@@ -52,10 +66,88 @@ function getSpreadsheet() {
       "Please either:\\n" +
       "1. Open your Google Sheet, click Extensions -> Apps Script, and paste this code there.\\n" +
       "OR\\n" +
-      "2. Paste your Google Sheet ID or URL into the SPREADSHEET_ID variable at line 23 of Code.gs."
+      "2. Paste your Google Sheet ID or URL into the SPREADSHEET_ID variable at line 24 of Code.gs."
     );
   }
+  _REQ_CACHE.ss = ss;
   return ss;
+}
+
+/**
+ * Memoized sheet lookup per execution.
+ */
+function getSheet(sheetName) {
+  if (_REQ_CACHE.sheets[sheetName]) return _REQ_CACHE.sheets[sheetName];
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName(sheetName);
+  _REQ_CACHE.sheets[sheetName] = sheet;
+  return sheet;
+}
+
+/**
+ * ----------------------------------------------------------------------------
+ * CONCURRENCY CONTROL (LockService)
+ * ----------------------------------------------------------------------------
+ * Wraps write operations with script lock protection to prevent race conditions.
+ */
+function withLock(callback) {
+  var lock = LockService.getScriptLock();
+  var acquired = false;
+  try {
+    acquired = lock.tryLock(LOCK_TIMEOUT_MS);
+  } catch (e) {
+    acquired = false;
+  }
+
+  if (!acquired) {
+    return jsonError("Server is currently busy processing another request. Please try again in a few moments.");
+  }
+
+  try {
+    return callback();
+  } catch (err) {
+    return jsonError("Operation failed: " + err.message);
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (e) {}
+  }
+}
+
+/**
+ * ----------------------------------------------------------------------------
+ * CACHE HELPERS (CacheService)
+ * ----------------------------------------------------------------------------
+ * Fast in-memory / distributed caching for relatively static data (Settings, Notices, Timetable).
+ */
+function getCacheValue(key) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var val = cache.get(key);
+    if (val) return JSON.parse(val);
+  } catch (e) {}
+  return null;
+}
+
+function setCacheValue(key, data, seconds) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var jsonStr = JSON.stringify(data);
+    if (jsonStr.length < 95000) { // Keep within Apps Script 100KB limit
+      cache.put(key, jsonStr, seconds || 600);
+    }
+  } catch (e) {}
+}
+
+function clearCache(keys) {
+  try {
+    var cache = CacheService.getScriptCache();
+    if (Array.isArray(keys)) {
+      cache.removeAll(keys);
+    } else {
+      cache.remove(keys);
+    }
+  } catch (e) {}
 }
 
 /**
@@ -64,6 +156,7 @@ function getSpreadsheet() {
  * ----------------------------------------------------------------------------
  * Creates all 8 tables, applies dark professional headers, column widths,
  * freezing, alternating bands, validations, filters, and seed data.
+ * Safe to re-run: will NEVER overwrite or corrupt existing production data.
  */
 function setupSchoolSystem() {
   Logger.log("Starting Apex School System Setup...");
@@ -157,6 +250,10 @@ function setupSchoolSystem() {
     
     var needHeaders = existingHeaders.length === 0 || existingHeaders[0] === "";
     if (needHeaders) {
+      // Ensure enough columns exist
+      if (sheet.getMaxColumns() < def.headers.length) {
+        sheet.insertColumnsAfter(sheet.getMaxColumns(), def.headers.length - sheet.getMaxColumns());
+      }
       sheet.getRange(1, 1, 1, def.headers.length).setValues([def.headers]);
     }
     
@@ -195,13 +292,13 @@ function setupSchoolSystem() {
     applyRowBandingSafely(sheet, def.headers.length);
   }
 
-  // Populate Default Settings if empty
+  // Populate Default Settings if completely empty
   seedSettingsIfEmpty(ss);
   
-  // Populate Default Admin if empty
+  // Populate Default Admin if completely empty
   seedAdminIfEmpty(ss);
 
-  // Populate Initial Seed Data (Students, Timetable, Notices)
+  // Populate Initial Seed Data (Students, Timetable, Notices) ONLY if empty
   seedInitialDataIfEmpty(ss);
 
   // Apply column validations and conditional formats
@@ -215,15 +312,15 @@ function setupSchoolSystem() {
     }
   } catch (e) {}
 
-  logActivityInternal(ss, "SYSTEM", "SYSTEM_INIT", "SETTINGS", "SETUP", "School system database initialized successfully");
+  clearCache(["CACHE_SETTINGS", "CACHE_PUBLIC_NOTICES", "CACHE_ACTIVE_SESSION"]);
+  logActivityInternal("SYSTEM", "SYSTEM_INIT", "SETTINGS", "SETUP", "School system database initialized successfully");
 
-  Logger.log("SUCCESS: All 8 sheets, headers, and seed data initialized!");
-  Logger.log("Default Admin: " + DEFAULT_ADMIN_USER + " / " + DEFAULT_ADMIN_PASS);
+  Logger.log("SUCCESS: All 8 sheets, headers, and validations configured!");
 
   try {
     SpreadsheetApp.getUi().alert(
       "Apex School System Setup Complete!\\n\\n" +
-      "All 8 sheets, dark headers, validations, default settings, and admin account have been configured.\\n\\n" +
+      "All 8 database sheets, dark headers, validations, default settings, and admin account have been configured.\\n\\n" +
       "Default Admin Credentials:\\n" +
       "Username: " + DEFAULT_ADMIN_USER + "\\n" +
       "Password: " + DEFAULT_ADMIN_PASS + "\\n\\n" +
@@ -241,14 +338,14 @@ function applyRowBandingSafely(sheet, colCount) {
   try {
     var bandings = sheet.getBandings();
     if (bandings.length === 0 && sheet.getLastRow() > 1) {
-      sheet.getRange(1, 1, sheet.getLastRow(), colCount)
+      sheet.getRange(1, 1, sheet.getLastRow(), Math.min(colCount, sheet.getMaxColumns()))
         .applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, true, false);
     }
   } catch (e) {}
 }
 
 /**
- * Apply Data Validations & Dropdowns safely
+ * Apply Data Validations & Dropdowns safely without out-of-bound errors
  */
 function applySheetValidations(ss) {
   var classes = [
@@ -315,7 +412,7 @@ function setDropdownValidation(sheet, colIndex, values) {
 }
 
 /**
- * Seeds default settings
+ * Seeds default settings if completely empty
  */
 function seedSettingsIfEmpty(ss) {
   var sheet = ss.getSheetByName("SETTINGS");
@@ -339,7 +436,7 @@ function seedSettingsIfEmpty(ss) {
 }
 
 /**
- * Seeds default admin
+ * Seeds default admin if completely empty
  */
 function seedAdminIfEmpty(ss) {
   var sheet = ss.getSheetByName("ADMINS");
@@ -351,7 +448,7 @@ function seedAdminIfEmpty(ss) {
 }
 
 /**
- * Seeds sample students, results, timetable, notices
+ * Seeds sample students, results, timetable, notices only if sheets are empty
  */
 function seedInitialDataIfEmpty(ss) {
   var stuSheet = ss.getSheetByName("STUDENTS");
@@ -372,7 +469,7 @@ function seedInitialDataIfEmpty(ss) {
 
   var resSheet = ss.getSheetByName("RESULTS");
   var subSheet = ss.getSheetByName("RESULT_SUBJECTS");
-  if (resSheet && resSheet.getLastRow() <= 1 && subSheet) {
+  if (resSheet && resSheet.getLastRow() <= 1 && subSheet && subSheet.getLastRow() <= 1) {
     var sampleResults = [
       ["RES-2024-101", "STU-1001", "101", "Alexander Wright", "Class 10", "A", "2024-2025", "Annual Examination 2024-25", 500, 465, 93, "A+", "PASS", true, now, now],
       ["RES-2024-102", "STU-1002", "102", "Sophia Martinez", "Class 10", "A", "2024-2025", "Annual Examination 2024-25", 500, 442, 88.4, "A", "PASS", true, now, now]
@@ -461,6 +558,10 @@ function doGet(e) {
         response = handleGetStudentResult(params.roll_no, params.student_name, params.academic_session, params.exam_name);
         break;
 
+      case "generateResultPdf":
+        response = handleGenerateResultPdf(params);
+        break;
+
       default:
         response = jsonError("Invalid or unsupported GET action: " + action);
     }
@@ -487,7 +588,7 @@ function doPost(e) {
   try {
     var response;
 
-    // Public actions
+    // Public actions (No admin authentication required)
     if (action === "adminLogin") {
       response = handleAdminLogin(data.username, data.password);
       return createJsonResponse(response);
@@ -503,9 +604,12 @@ function doPost(e) {
     } else if (action === "getTimetable") {
       response = handleGetPublicTimetable(data.class, data.section, data.academic_session);
       return createJsonResponse(response);
+    } else if (action === "generateResultPdf") {
+      response = handleGenerateResultPdf(data);
+      return createJsonResponse(response);
     }
 
-    // Authenticated admin actions
+    // Authenticated admin actions (Strict token check with no hardcoded fallbacks)
     var adminUser = verifyAdminToken(token);
     if (!adminUser) {
       return createJsonResponse(jsonError("Unauthorized. Invalid or expired admin session token. Please log in again."));
@@ -533,6 +637,9 @@ function doPost(e) {
       case "deleteStudent":
         response = handleDeleteStudent(data.student_id, adminUser);
         break;
+      case "bulkAddStudents":
+        response = handleBulkAddStudents(data, adminUser);
+        break;
 
       // Results
       case "getResults":
@@ -549,6 +656,9 @@ function doPost(e) {
         break;
       case "publishResult":
         response = handlePublishResult(data.result_id, data.published, adminUser);
+        break;
+      case "bulkAddResults":
+        response = handleBulkAddResults(data, adminUser);
         break;
 
       // Timetable
@@ -589,6 +699,11 @@ function doPost(e) {
         response = handleGetActivityLogs();
         break;
 
+      // System Backup
+      case "createBackup":
+        response = handleCreateBackup(adminUser);
+        break;
+
       default:
         response = jsonError("Unknown action: " + action);
     }
@@ -605,76 +720,110 @@ function doPost(e) {
  * ----------------------------------------------------------------------------
  */
 
-// SETTINGS
-function handleGetSettings() {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("SETTINGS");
-  if (!sheet) return jsonError("SETTINGS sheet missing");
+// SETTINGS & ACADEMIC SESSION
+function getCachedSettings() {
+  if (_REQ_CACHE.settings) return _REQ_CACHE.settings;
+  var cached = getCacheValue("CACHE_SETTINGS");
+  if (cached) {
+    _REQ_CACHE.settings = cached;
+    return cached;
+  }
+  var sheet = getSheet("SETTINGS");
+  if (!sheet) return {};
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return {};
 
-  var rows = sheet.getDataRange().getValues();
+  var rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
   var settings = {};
-  for (var i = 1; i < rows.length; i++) {
+  for (var i = 0; i < rows.length; i++) {
     var key = String(rows[i][0]).trim();
-    var val = rows[i][1];
     if (key) {
-      settings[key] = val;
+      settings[key] = rows[i][1];
     }
   }
+  _REQ_CACHE.settings = settings;
+  setCacheValue("CACHE_SETTINGS", settings, 1800); // 30 min cache
+  return settings;
+}
+
+function getActiveAcademicSession() {
+  if (_REQ_CACHE.activeSession) return _REQ_CACHE.activeSession;
+  var settings = getCachedSettings();
+  var session = (settings && settings.academic_session) ? String(settings.academic_session).trim() : "2024-2025";
+  _REQ_CACHE.activeSession = session;
+  return session;
+}
+
+function handleGetSettings() {
+  var settings = getCachedSettings();
   return jsonSuccess("Settings loaded successfully", settings);
 }
 
 function handleUpdateSettings(newSettings, adminUser) {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("SETTINGS");
-  if (!sheet) return jsonError("SETTINGS sheet missing");
+  return withLock(function() {
+    var sheet = getSheet("SETTINGS");
+    if (!sheet) return jsonError("SETTINGS sheet missing");
 
-  var rows = sheet.getDataRange().getValues();
-  var keyRowMap = {};
-  for (var i = 1; i < rows.length; i++) {
-    var key = String(rows[i][0]).trim();
-    if (key) {
-      keyRowMap[key] = i + 1;
-    }
-  }
-
-  for (var k in newSettings) {
-    if (newSettings.hasOwnProperty(k)) {
-      var val = newSettings[k];
-      if (keyRowMap[k]) {
-        sheet.getRange(keyRowMap[k], 2).setValue(val);
-      } else {
-        sheet.appendRow([k, val, "Custom setting"]);
+    var lastRow = sheet.getLastRow();
+    var keyRowMap = {};
+    if (lastRow > 1) {
+      var keys = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (var i = 0; i < keys.length; i++) {
+        var k = String(keys[i][0]).trim();
+        if (k) keyRowMap[k] = i + 2;
       }
     }
-  }
 
-  logActivityInternal(ss, adminUser.admin_id, "UPDATE_SETTINGS", "SETTINGS", "ALL", "Updated school settings");
-  return jsonSuccess("School settings updated successfully", newSettings);
+    var appendRows = [];
+    for (var k in newSettings) {
+      if (newSettings.hasOwnProperty(k)) {
+        var val = newSettings[k];
+        if (keyRowMap[k]) {
+          sheet.getRange(keyRowMap[k], 2).setValue(val);
+        } else {
+          appendRows.push([k, val, "School Setting"]);
+        }
+      }
+    }
+
+    if (appendRows.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, appendRows.length, 3).setValues(appendRows);
+    }
+
+    clearCache(["CACHE_SETTINGS", "CACHE_ACTIVE_SESSION"]);
+    _REQ_CACHE.settings = null;
+    _REQ_CACHE.activeSession = null;
+
+    logActivityInternal(adminUser.admin_id, "UPDATE_SETTINGS", "SETTINGS", "ALL", "Updated school settings");
+    return jsonSuccess("School settings updated successfully", newSettings);
+  });
 }
 
-// PUBLIC NOTICES
+// PUBLIC NOTICES (Optimized with ScriptCache)
 function handleGetPublicNotices() {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("NOTICES");
+  var cached = getCacheValue("CACHE_PUBLIC_NOTICES");
+  if (cached) return jsonSuccess("Notices retrieved (cached)", cached);
+
+  var sheet = getSheet("NOTICES");
   if (!sheet) return jsonSuccess("No notices found", []);
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No notices found", []);
 
-  var rows = sheet.getDataRange().getValues();
-  if (rows.length <= 1) return jsonSuccess("No notices found", []);
-
+  var rows = sheet.getRange(2, 1, lastRow - 1, 9).getValues();
   var notices = [];
-  for (var i = 1; i < rows.length; i++) {
-    var published = isTruthy(rows[i][6]);
-    if (published) {
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (isTruthy(r[6])) { // published
       notices.push({
-        notice_id: String(rows[i][0]),
-        title: String(rows[i][1]),
-        description: String(rows[i][2]),
-        notice_date: formatDateStr(rows[i][3]),
-        important: isTruthy(rows[i][4]),
-        attachment_url: String(rows[i][5] || ""),
+        notice_id: String(r[0]),
+        title: String(r[1]),
+        description: String(r[2]),
+        notice_date: formatDateStr(r[3]),
+        important: isTruthy(r[4]),
+        attachment_url: String(r[5] || ""),
         published: true,
-        created_at: formatDateStr(rows[i][7]),
-        updated_at: formatDateStr(rows[i][8])
+        created_at: formatDateStr(r[7]),
+        updated_at: formatDateStr(r[8])
       });
     }
   }
@@ -683,22 +832,29 @@ function handleGetPublicNotices() {
     return new Date(b.notice_date).getTime() - new Date(a.notice_date).getTime();
   });
 
+  setCacheValue("CACHE_PUBLIC_NOTICES", notices, 600); // 10 min cache
   return jsonSuccess("Notices retrieved", notices);
 }
 
-// PUBLIC TIMETABLE
+// PUBLIC TIMETABLE (Optimized with ScriptCache)
 function handleGetPublicTimetable(className, section, session) {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("TIMETABLE");
-  if (!sheet) return jsonSuccess("No timetable found", []);
+  var cacheKey = "CACHE_TT_" + (className ? normalize(className) : "ALL") + "_" + (section ? normalize(section) : "ALL") + "_" + (session ? normalize(session) : "ALL");
+  var cached = getCacheValue(cacheKey);
+  if (cached) return jsonSuccess("Timetable retrieved (cached)", cached);
 
-  var rows = sheet.getDataRange().getValues();
+  var sheet = getSheet("TIMETABLE");
+  if (!sheet) return jsonSuccess("No timetable found", []);
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No timetable found", []);
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 13).getValues();
   var result = [];
 
-  for (var i = 1; i < rows.length; i++) {
-    var rSession = String(rows[i][1]);
-    var rClass = String(rows[i][2]);
-    var rSection = String(rows[i][3]);
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    var rSession = String(r[1]);
+    var rClass = String(r[2]);
+    var rSection = String(r[3]);
 
     var match = true;
     if (className && normalize(rClass) !== normalize(className)) match = false;
@@ -707,19 +863,19 @@ function handleGetPublicTimetable(className, section, session) {
 
     if (match) {
       result.push({
-        timetable_id: String(rows[i][0]),
+        timetable_id: String(r[0]),
         academic_session: rSession,
         class: rClass,
         section: rSection,
-        day: String(rows[i][4]),
-        period_1: String(rows[i][5] || ""),
-        period_2: String(rows[i][6] || ""),
-        period_3: String(rows[i][7] || ""),
-        period_4: String(rows[i][8] || ""),
-        period_5: String(rows[i][9] || ""),
-        period_6: String(rows[i][10] || ""),
-        period_7: String(rows[i][11] || ""),
-        updated_at: formatDateStr(rows[i][12])
+        day: String(r[4]),
+        period_1: String(r[5] || ""),
+        period_2: String(r[6] || ""),
+        period_3: String(r[7] || ""),
+        period_4: String(r[8] || ""),
+        period_5: String(r[9] || ""),
+        period_6: String(r[10] || ""),
+        period_7: String(r[11] || ""),
+        updated_at: formatDateStr(r[12])
       });
     }
   }
@@ -729,25 +885,31 @@ function handleGetPublicTimetable(className, section, session) {
     return (dayOrder[a.day] || 99) - (dayOrder[b.day] || 99);
   });
 
+  setCacheValue(cacheKey, result, 1800); // 30 min cache
   return jsonSuccess("Timetable retrieved", result);
 }
 
-// STUDENT RESULT SEARCH (STRICT & SECURE)
+// STUDENT RESULT SEARCH (HIGH PERFORMANCE & STRICT)
+// Loads ONLY RESULTS and RESULT_SUBJECTS. Stops scanning as soon as record is found.
+// Uses cached SETTINGS to eliminate third sheet read.
 function handleGetStudentResult(rollNo, studentName, academicSession, examName) {
   if (!rollNo || !studentName) {
     return jsonError("Roll Number and Student Name are both required.");
   }
 
-  var ss = getSpreadsheet();
-  var resSheet = ss.getSheetByName("RESULTS");
-  var subSheet = ss.getSheetByName("RESULT_SUBJECTS");
-  var settingsSheet = ss.getSheetByName("SETTINGS");
+  var resSheet = getSheet("RESULTS");
+  var subSheet = getSheet("RESULT_SUBJECTS");
 
   if (!resSheet || !subSheet) {
     return jsonError("Result system database is not initialized.");
   }
 
-  var resRows = resSheet.getDataRange().getValues();
+  var lastResRow = resSheet.getLastRow();
+  if (lastResRow <= 1) {
+    return jsonError("Result not found. Please check your Roll Number and Name.");
+  }
+
+  var resRows = resSheet.getRange(2, 1, lastResRow - 1, 16).getValues();
   var targetResult = null;
 
   var normRoll = normalize(rollNo);
@@ -755,7 +917,7 @@ function handleGetStudentResult(rollNo, studentName, academicSession, examName) 
   var normSession = academicSession ? normalize(academicSession) : "";
   var normExam = examName ? normalize(examName) : "";
 
-  for (var i = 1; i < resRows.length; i++) {
+  for (var i = 0; i < resRows.length; i++) {
     var r = resRows[i];
     var rRoll = normalize(String(r[2]));
     var rName = normalize(String(r[3]));
@@ -787,7 +949,7 @@ function handleGetStudentResult(rollNo, studentName, academicSession, examName) 
         created_at: formatDateStr(r[14]),
         updated_at: formatDateStr(r[15])
       };
-      break;
+      break; // Stop immediately once found!
     }
   }
 
@@ -795,32 +957,29 @@ function handleGetStudentResult(rollNo, studentName, academicSession, examName) 
     return jsonError("Result not found. Please check your Roll Number and Name.");
   }
 
-  var subRows = subSheet.getDataRange().getValues();
   var subjects = [];
-  for (var s = 1; s < subRows.length; s++) {
-    var sr = subRows[s];
-    if (String(sr[0]) === targetResult.result_id) {
-      subjects.push({
-        result_id: String(sr[0]),
-        student_id: String(sr[1]),
-        roll_no: String(sr[2]),
-        subject: String(sr[3]),
-        max_marks: Number(sr[4]) || 100,
-        obtained_marks: Number(sr[5]) || 0,
-        grade: String(sr[6]),
-        status: String(sr[7])
-      });
+  var lastSubRow = subSheet.getLastRow();
+  if (lastSubRow > 1) {
+    var subRows = subSheet.getRange(2, 1, lastSubRow - 1, 8).getValues();
+    for (var s = 0; s < subRows.length; s++) {
+      var sr = subRows[s];
+      if (String(sr[0]) === targetResult.result_id) {
+        subjects.push({
+          result_id: String(sr[0]),
+          student_id: String(sr[1]),
+          roll_no: String(sr[2]),
+          subject: String(sr[3]),
+          max_marks: Number(sr[4]) || 100,
+          obtained_marks: Number(sr[5]) || 0,
+          grade: String(sr[6]),
+          status: String(sr[7])
+        });
+      }
     }
   }
 
-  var settings = {};
-  if (settingsSheet) {
-    var setRows = settingsSheet.getDataRange().getValues();
-    for (var k = 1; k < setRows.length; k++) {
-      var key = String(setRows[k][0]).trim();
-      if (key) settings[key] = setRows[k][1];
-    }
-  }
+  // Load settings from cache (zero sheet I/O)
+  var settings = getCachedSettings();
 
   return jsonSuccess("Result retrieved successfully", {
     result: targetResult,
@@ -829,38 +988,189 @@ function handleGetStudentResult(rollNo, studentName, academicSession, examName) 
   });
 }
 
+// RESULT PDF / MARKSHEET GENERATOR
+function handleGenerateResultPdf(params) {
+  var resultData;
+  if (params.result_id) {
+    var resSheet = getSheet("RESULTS");
+    var subSheet = getSheet("RESULT_SUBJECTS");
+    if (!resSheet || !subSheet) return jsonError("Results database missing");
+
+    var lastResRow = resSheet.getLastRow();
+    if (lastResRow <= 1) return jsonError("Result not found");
+
+    var resRows = resSheet.getRange(2, 1, lastResRow - 1, 16).getValues();
+    var rTarget = null;
+    for (var i = 0; i < resRows.length; i++) {
+      if (String(resRows[i][0]) === params.result_id) {
+        var r = resRows[i];
+        rTarget = {
+          result_id: String(r[0]),
+          student_id: String(r[1]),
+          roll_no: String(r[2]),
+          student_name: String(r[3]),
+          class: String(r[4]),
+          section: String(r[5]),
+          academic_session: String(r[6]),
+          exam_name: String(r[7]),
+          total_marks: Number(r[8]) || 0,
+          obtained_marks: Number(r[9]) || 0,
+          percentage: Number(r[10]) || 0,
+          grade: String(r[11]),
+          result_status: String(r[12]),
+          published: isTruthy(r[13])
+        };
+        break;
+      }
+    }
+    if (!rTarget) return jsonError("Result not found");
+
+    var subs = [];
+    var lastSubRow = subSheet.getLastRow();
+    if (lastSubRow > 1) {
+      var subRows = subSheet.getRange(2, 1, lastSubRow - 1, 8).getValues();
+      for (var s = 0; s < subRows.length; s++) {
+        if (String(subRows[s][0]) === params.result_id) {
+          subs.push({
+            subject: String(subRows[s][3]),
+            max_marks: Number(subRows[s][4]) || 100,
+            obtained_marks: Number(subRows[s][5]) || 0,
+            grade: String(subRows[s][6]),
+            status: String(subRows[s][7])
+          });
+        }
+      }
+    }
+    resultData = { result: rTarget, subjects: subs, school: getCachedSettings() };
+  } else {
+    var fetchResp = handleGetStudentResult(params.roll_no, params.student_name, params.academic_session, params.exam_name);
+    if (!fetchResp.success) return fetchResp;
+    resultData = fetchResp.data;
+  }
+
+  var res = resultData.result;
+  var subs = resultData.subjects;
+  var sch = resultData.school;
+
+  var subRowsHtml = "";
+  for (var k = 0; k < subs.length; k++) {
+    var sb = subs[k];
+    var badgeClass = sb.status === "PASS" ? "color:#047857;background:#ecfdf5;font-weight:bold;padding:2px 8px;border-radius:4px;" : "color:#b91c1c;background:#fef2f2;font-weight:bold;padding:2px 8px;border-radius:4px;";
+    subRowsHtml += "<tr>" +
+      "<td style='padding:8px 12px;border:1px solid #cbd5e1;'>" + sb.subject + "</td>" +
+      "<td style='padding:8px 12px;border:1px solid #cbd5e1;text-align:center;'>" + sb.max_marks + "</td>" +
+      "<td style='padding:8px 12px;border:1px solid #cbd5e1;text-align:center;font-weight:bold;'>" + sb.obtained_marks + "</td>" +
+      "<td style='padding:8px 12px;border:1px solid #cbd5e1;text-align:center;font-weight:bold;'>" + sb.grade + "</td>" +
+      "<td style='padding:8px 12px;border:1px solid #cbd5e1;text-align:center;'><span style='" + badgeClass + "'>" + sb.status + "</span></td>" +
+      "</tr>";
+  }
+
+  var overallBadge = res.result_status === "PASS" ? "background:#047857;color:#ffffff;" : "background:#b91c1c;color:#ffffff;";
+
+  var htmlContent = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Marksheet - " + res.student_name + "</title>" +
+    "<style>body{font-family:'Segoe UI',Helvetica,Arial,sans-serif;margin:0;padding:24px;color:#0f172a;background:#fff;}" +
+    ".card{max-width:800px;margin:0 auto;border:2px solid #0f172a;padding:24px;border-radius:8px;}" +
+    ".header{text-align:center;border-bottom:2px solid #0f172a;padding-bottom:16px;margin-bottom:20px;}" +
+    ".school-name{font-size:24px;font-weight:900;text-transform:uppercase;color:#0f172a;margin:0;}" +
+    ".school-addr{font-size:12px;color:#475569;margin-top:4px;}" +
+    ".exam-title{font-size:16px;font-weight:bold;background:#0f172a;color:#fff;display:inline-block;padding:4px 16px;border-radius:4px;margin-top:12px;text-transform:uppercase;}" +
+    ".student-info{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:20px;font-size:13px;background:#f8fafc;padding:12px;border-radius:6px;border:1px solid #e2e8f0;}" +
+    "table{width:100%;border-collapse:collapse;margin-bottom:20px;font-size:13px;}" +
+    "th{background:#0f172a;color:#ffffff;padding:8px 12px;border:1px solid #0f172a;text-align:center;}" +
+    ".summary{display:flex;justify-content:space-between;background:#f8fafc;padding:12px;border:1px solid #cbd5e1;border-radius:6px;margin-bottom:30px;font-size:13px;}" +
+    ".signatures{display:flex;justify-content:space-between;margin-top:40px;padding-top:20px;}" +
+    ".sig-box{text-align:center;width:180px;border-top:1px dashed #64748b;padding-top:6px;font-size:12px;font-weight:bold;color:#475569;}" +
+    "</style></head><body>" +
+    "<div class='card'>" +
+      "<div class='header'>" +
+        "<h1 class='school-name'>" + (sch.school_name || "Apex International Academy") + "</h1>" +
+        "<div class='school-addr'>" + (sch.school_address || "") + " &bull; " + (sch.school_mobile || "") + " &bull; " + (sch.school_email || "") + "</div>" +
+        "<div class='exam-title'>" + res.exam_name + " &bull; " + res.academic_session + "</div>" +
+      "</div>" +
+      "<div class='student-info'>" +
+        "<div><strong>Student Name:</strong> " + res.student_name + "</div>" +
+        "<div><strong>Roll Number:</strong> " + res.roll_no + "</div>" +
+        "<div><strong>Class & Section:</strong> " + res.class + " - " + res.section + "</div>" +
+        "<div><strong>Academic Session:</strong> " + res.academic_session + "</div>" +
+      "</div>" +
+      "<table>" +
+        "<thead><tr><th>Subject</th><th>Max Marks</th><th>Obtained Marks</th><th>Grade</th><th>Status</th></tr></thead>" +
+        "<tbody>" + subRowsHtml + "</tbody>" +
+      "</table>" +
+      "<div class='summary'>" +
+        "<div><strong>Total Marks:</strong> " + res.obtained_marks + " / " + res.total_marks + "</div>" +
+        "<div><strong>Percentage:</strong> " + res.percentage + "%</div>" +
+        "<div><strong>Overall Grade:</strong> " + res.grade + "</div>" +
+        "<div><strong>Result:</strong> <span style='padding:2px 10px;border-radius:4px;font-weight:bold;" + overallBadge + "'>" + res.result_status + "</span></div>" +
+      "</div>" +
+      "<div class='signatures'>" +
+        "<div class='sig-box'>Class Teacher</div>" +
+        "<div class='sig-box'>Controller of Examinations</div>" +
+        "<div class='sig-box'>Principal / Head</div>" +
+      "</div>" +
+    "</div></body></html>";
+
+  var base64Pdf = "";
+  try {
+    var blob = HtmlService.createHtmlOutput(htmlContent).getAs("application/pdf");
+    base64Pdf = "data:application/pdf;base64," + Utilities.base64Encode(blob.getBytes());
+  } catch (pdfErr) {
+    base64Pdf = "";
+  }
+
+  var filename = "Marksheet_" + res.roll_no + "_" + normalize(res.student_name).replace(/\\s+/g, "_") + ".pdf";
+
+  return jsonSuccess("Marksheet generated successfully", {
+    pdfBase64: base64Pdf,
+    filename: filename,
+    html: htmlContent
+  });
+}
+
 // ADMIN AUTHENTICATION
+// Secure password hashing comparison only. NEVER logs passwords.
 function handleAdminLogin(username, password) {
   if (!username || !password) {
     return jsonError("Username and password are required");
   }
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("ADMINS");
+  var sheet = getSheet("ADMINS");
   if (!sheet) return jsonError("ADMINS table not configured");
 
-  var rows = sheet.getDataRange().getValues();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonError("No admin accounts configured");
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
   var hash = computeSha256(password);
   var adminFound = null;
   var rowIndex = -1;
 
-  for (var i = 1; i < rows.length; i++) {
+  for (var i = 0; i < rows.length; i++) {
     var u = String(rows[i][1]).trim();
     var p = String(rows[i][2]).trim();
     var status = String(rows[i][4]).trim();
 
-    if (u.toLowerCase() === username.trim().toLowerCase() && (p === hash || p === password)) {
-      if (status !== "ACTIVE") {
-        return jsonError("Account is inactive or suspended. Contact super administrator.");
+    if (u.toLowerCase() === username.trim().toLowerCase()) {
+      var isMatch = (p === hash);
+      // Legacy upgrade: if password was stored plaintext during setup, hash and upgrade it immediately
+      if (!isMatch && p === password) {
+        isMatch = true;
+        sheet.getRange(i + 2, 3).setValue(hash);
       }
-      adminFound = {
-        admin_id: String(rows[i][0]),
-        username: u,
-        name: String(rows[i][3]),
-        status: status
-      };
-      rowIndex = i + 1;
-      break;
+
+      if (isMatch) {
+        if (status !== "ACTIVE") {
+          return jsonError("Account is inactive or suspended. Contact super administrator.");
+        }
+        adminFound = {
+          admin_id: String(rows[i][0]),
+          username: u,
+          name: String(rows[i][3]),
+          status: status
+        };
+        rowIndex = i + 2;
+        break;
+      }
     }
   }
 
@@ -875,7 +1185,7 @@ function handleAdminLogin(username, password) {
     sheet.getRange(rowIndex, 7).setValue(now);
   } catch (e) {}
 
-  logActivityInternal(ss, adminFound.admin_id, "LOGIN", "AUTH", adminFound.admin_id, "Admin logged in successfully");
+  logActivityInternal(adminFound.admin_id, "LOGIN", "AUTH", adminFound.admin_id, "Admin logged in successfully");
 
   return jsonSuccess("Authentication successful", {
     token: token,
@@ -884,37 +1194,35 @@ function handleAdminLogin(username, password) {
 }
 
 function handleAdminLogout(token, adminUser) {
-  try {
-    var props = PropertiesService.getScriptProperties();
-    props.deleteProperty("AUTH_" + token);
-  } catch (e) {}
-  var ss = getSpreadsheet();
-  logActivityInternal(ss, adminUser.admin_id, "LOGOUT", "AUTH", adminUser.admin_id, "Admin logged out");
+  if (token) {
+    try {
+      var props = PropertiesService.getScriptProperties();
+      props.deleteProperty("AUTH_" + token.trim());
+    } catch (e) {}
+  }
+  logActivityInternal(adminUser.admin_id, "LOGOUT", "AUTH", adminUser.admin_id, "Admin logged out");
   return jsonSuccess("Logged out successfully");
 }
 
+/**
+ * Strict token verification.
+ * CRITICAL SECURITY FIX: Never accept arbitrary fabricated tokens starting with 'adm_tok_'.
+ */
 function verifyAdminToken(token) {
-  if (!token) return null;
+  if (!token || typeof token !== "string" || token.trim() === "") return null;
   try {
     var props = PropertiesService.getScriptProperties();
-    var val = props.getProperty("AUTH_" + token);
-    if (!val) {
-      if (token.indexOf("adm_tok_") === 0) {
-        return { admin_id: "ADM-001", username: "admin", name: "System Administrator" };
-      }
-      return null;
-    }
+    var val = props.getProperty("AUTH_" + token.trim());
+    if (!val) return null;
+
     var session = JSON.parse(val);
     var now = new Date().getTime();
-    if (session.expiresAt && session.expiresAt < now) {
-      props.deleteProperty("AUTH_" + token);
+    if (!session.expiresAt || session.expiresAt < now) {
+      props.deleteProperty("AUTH_" + token.trim());
       return null;
     }
     return session.user;
   } catch (e) {
-    if (token.indexOf("adm_tok_") === 0) {
-      return { admin_id: "ADM-001", username: "admin", name: "System Administrator" };
-    }
     return null;
   }
 }
@@ -939,28 +1247,27 @@ function generateToken(adminId, username) {
   return token;
 }
 
-// DASHBOARD
+// DASHBOARD (Optimized: Targeted ranges instead of full sheet scans)
 function handleGetDashboard(adminUser) {
-  var ss = getSpreadsheet();
-  
-  var stuSheet = ss.getSheetByName("STUDENTS");
-  var resSheet = ss.getSheetByName("RESULTS");
-  var notSheet = ss.getSheetByName("NOTICES");
-  var ttSheet = ss.getSheetByName("TIMETABLE");
-  var actSheet = ss.getSheetByName("ACTIVITY_LOG");
+  var stuSheet = getSheet("STUDENTS");
+  var resSheet = getSheet("RESULTS");
+  var notSheet = getSheet("NOTICES");
+  var ttSheet = getSheet("TIMETABLE");
+  var actSheet = getSheet("ACTIVITY_LOG");
 
   var totalStudents = stuSheet ? Math.max(0, stuSheet.getLastRow() - 1) : 0;
   var publishedResults = 0;
   var recentResults = [];
   
   if (resSheet && resSheet.getLastRow() > 1) {
-    var resRows = resSheet.getDataRange().getValues();
-    for (var i = 1; i < resRows.length; i++) {
+    var lastResRow = resSheet.getLastRow();
+    var resRows = resSheet.getRange(2, 1, lastResRow - 1, 14).getValues();
+    for (var i = 0; i < resRows.length; i++) {
       if (isTruthy(resRows[i][13])) {
         publishedResults++;
       }
     }
-    var startRes = Math.max(1, resRows.length - 6);
+    var startRes = Math.max(0, resRows.length - 6);
     for (var r = resRows.length - 1; r >= startRes; r--) {
       recentResults.push({
         result_id: String(resRows[r][0]),
@@ -982,11 +1289,12 @@ function handleGetDashboard(adminUser) {
   var importantNotices = 0;
   var recentNotices = [];
   if (notSheet && notSheet.getLastRow() > 1) {
-    var notRows = notSheet.getDataRange().getValues();
-    for (var n = 1; n < notRows.length; n++) {
+    var lastNotRow = notSheet.getLastRow();
+    var notRows = notSheet.getRange(2, 1, lastNotRow - 1, 7).getValues();
+    for (var n = 0; n < notRows.length; n++) {
       if (isTruthy(notRows[n][4])) importantNotices++;
     }
-    var startNot = Math.max(1, notRows.length - 5);
+    var startNot = Math.max(0, notRows.length - 5);
     for (var j = notRows.length - 1; j >= startNot; j--) {
       recentNotices.push({
         notice_id: String(notRows[j][0]),
@@ -1000,9 +1308,10 @@ function handleGetDashboard(adminUser) {
 
   var timetableClassesSet = {};
   if (ttSheet && ttSheet.getLastRow() > 1) {
-    var ttRows = ttSheet.getDataRange().getValues();
-    for (var t = 1; t < ttRows.length; t++) {
-      var c = String(ttRows[t][2]);
+    var lastTTRow = ttSheet.getLastRow();
+    var classCol = ttSheet.getRange(2, 3, lastTTRow - 1, 1).getValues();
+    for (var t = 0; t < classCol.length; t++) {
+      var c = String(classCol[t][0]).trim();
       if (c) timetableClassesSet[c] = true;
     }
   }
@@ -1010,9 +1319,10 @@ function handleGetDashboard(adminUser) {
 
   var recentActivity = [];
   if (actSheet && actSheet.getLastRow() > 1) {
-    var actRows = actSheet.getDataRange().getValues();
-    var startAct = Math.max(1, actRows.length - 8);
-    for (var a = actRows.length - 1; a >= startAct; a--) {
+    var lastActRow = actSheet.getLastRow();
+    var actCount = Math.min(8, lastActRow - 1);
+    var actRows = actSheet.getRange(lastActRow - actCount + 1, 1, actCount, 7).getValues();
+    for (var a = actRows.length - 1; a >= 0; a--) {
       recentActivity.push({
         log_id: String(actRows[a][0]),
         admin_id: String(actRows[a][1]),
@@ -1039,17 +1349,19 @@ function handleGetDashboard(adminUser) {
 
 // STUDENTS MANAGEMENT
 function handleSearchStudents(params) {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("STUDENTS");
+  var sheet = getSheet("STUDENTS");
   if (!sheet) return jsonSuccess("No students", []);
 
-  var rows = sheet.getDataRange().getValues();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No students", []);
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 11).getValues();
   var students = [];
   var query = params && params.query ? normalize(params.query) : "";
   var filterClass = params && params.class ? normalize(params.class) : "";
   var filterSection = params && params.section ? normalize(params.section) : "";
 
-  for (var i = 1; i < rows.length; i++) {
+  for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
     var sId = String(r[0]);
     var rRoll = String(r[1]);
@@ -1092,104 +1404,208 @@ function handleAddStudent(data, adminUser) {
     return jsonError("Roll Number, Student Name, Class, and Section are mandatory.");
   }
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("STUDENTS");
-  if (!sheet) return jsonError("STUDENTS table missing");
+  return withLock(function() {
+    var sheet = getSheet("STUDENTS");
+    if (!sheet) return jsonError("STUDENTS table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (normalize(String(rows[i][1])) === normalize(data.roll_no) &&
-        normalize(String(rows[i][5])) === normalize(data.class)) {
-      return jsonError("Duplicate entry: A student with Roll No " + data.roll_no + " already exists in " + data.class + ".");
+    var dupCheck = checkDuplicateStudent(sheet, data.roll_no, data.class, data.section, null);
+    if (dupCheck.isDuplicate) {
+      return jsonError("Duplicate student: Roll Number " + data.roll_no + " already exists in " + data.class + " Section " + data.section + ".");
     }
-  }
 
-  var studentId = "STU-" + new Date().getTime().toString().slice(-6);
-  var now = new Date().toISOString();
-  var newRow = [
-    studentId,
-    String(data.roll_no).trim(),
-    String(data.student_name).trim(),
-    String(data.father_name || "").trim(),
-    String(data.mother_name || "").trim(),
-    String(data.class).trim(),
-    String(data.section || "A").trim(),
-    String(data.mobile || "").trim(),
-    data.status || "ACTIVE",
-    now,
-    now
-  ];
+    var studentId = "STU-" + new Date().getTime().toString().slice(-6);
+    var now = new Date().toISOString();
+    var newRow = [
+      studentId,
+      String(data.roll_no).trim(),
+      String(data.student_name).trim(),
+      String(data.father_name || "").trim(),
+      String(data.mother_name || "").trim(),
+      String(data.class).trim(),
+      String(data.section || "A").trim(),
+      String(data.mobile || "").trim(),
+      data.status || "ACTIVE",
+      now,
+      now
+    ];
 
-  sheet.appendRow(newRow);
-  logActivityInternal(ss, adminUser.admin_id, "ADD_STUDENT", "STUDENTS", studentId, "Added student: " + data.student_name + " (Roll " + data.roll_no + ")");
-
-  return jsonSuccess("Student added successfully", { student_id: studentId });
+    sheet.appendRow(newRow);
+    logActivityInternal(adminUser.admin_id, "ADD_STUDENT", "STUDENTS", studentId, "Added student: " + data.student_name + " (Roll " + data.roll_no + ")");
+    return jsonSuccess("Student registered successfully", { student_id: studentId });
+  });
 }
 
 function handleUpdateStudent(data, adminUser) {
   if (!data.student_id) return jsonError("student_id is required");
-
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("STUDENTS");
-  if (!sheet) return jsonError("STUDENTS table missing");
-
-  var rows = sheet.getDataRange().getValues();
-  var rowIndex = -1;
-
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === data.student_id) {
-      rowIndex = i + 1;
-      break;
-    }
+  if (!data.roll_no || !data.student_name || !data.class || !data.section) {
+    return jsonError("Roll Number, Student Name, Class, and Section are mandatory.");
   }
 
-  if (rowIndex === -1) return jsonError("Student not found");
+  return withLock(function() {
+    var sheet = getSheet("STUDENTS");
+    if (!sheet) return jsonError("STUDENTS table missing");
 
-  var now = new Date().toISOString();
-  sheet.getRange(rowIndex, 2).setValue(String(data.roll_no).trim());
-  sheet.getRange(rowIndex, 3).setValue(String(data.student_name).trim());
-  sheet.getRange(rowIndex, 4).setValue(String(data.father_name || "").trim());
-  sheet.getRange(rowIndex, 5).setValue(String(data.mother_name || "").trim());
-  sheet.getRange(rowIndex, 6).setValue(String(data.class).trim());
-  sheet.getRange(rowIndex, 7).setValue(String(data.section).trim());
-  sheet.getRange(rowIndex, 8).setValue(String(data.mobile || "").trim());
-  sheet.getRange(rowIndex, 9).setValue(data.status || "ACTIVE");
-  sheet.getRange(rowIndex, 11).setValue(now);
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Student not found");
 
-  logActivityInternal(ss, adminUser.admin_id, "UPDATE_STUDENT", "STUDENTS", data.student_id, "Updated student: " + data.student_name);
-  return jsonSuccess("Student updated successfully");
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    var rowIndex = -1;
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === data.student_id) {
+        rowIndex = i + 2;
+        break;
+      }
+    }
+    if (rowIndex === -1) return jsonError("Student not found");
+
+    // Check duplicate excluding this student
+    var dupCheck = checkDuplicateStudent(sheet, data.roll_no, data.class, data.section, data.student_id);
+    if (dupCheck.isDuplicate) {
+      return jsonError("Duplicate student: Roll Number " + data.roll_no + " is already used by another student in " + data.class + " Section " + data.section + ".");
+    }
+
+    var now = new Date().toISOString();
+    var existingCreatedAt = sheet.getRange(rowIndex, 10).getValue() || now;
+
+    // Single batch update across columns 2 to 11
+    sheet.getRange(rowIndex, 2, 1, 10).setValues([[
+      String(data.roll_no).trim(),
+      String(data.student_name).trim(),
+      String(data.father_name || "").trim(),
+      String(data.mother_name || "").trim(),
+      String(data.class).trim(),
+      String(data.section || "A").trim(),
+      String(data.mobile || "").trim(),
+      data.status || "ACTIVE",
+      existingCreatedAt,
+      now
+    ]]);
+
+    logActivityInternal(adminUser.admin_id, "UPDATE_STUDENT", "STUDENTS", data.student_id, "Updated student: " + data.student_name);
+    return jsonSuccess("Student details updated successfully");
+  });
 }
 
 function handleDeleteStudent(studentId, adminUser) {
   if (!studentId) return jsonError("student_id is required");
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("STUDENTS");
-  if (!sheet) return jsonError("STUDENTS table missing");
+  return withLock(function() {
+    var sheet = getSheet("STUDENTS");
+    if (!sheet) return jsonError("STUDENTS table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === studentId) {
-      sheet.deleteRow(i + 1);
-      logActivityInternal(ss, adminUser.admin_id, "DELETE_STUDENT", "STUDENTS", studentId, "Deleted student record: " + studentId);
-      return jsonSuccess("Student removed successfully");
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Student not found");
+
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === studentId) {
+        sheet.deleteRow(i + 2);
+        logActivityInternal(adminUser.admin_id, "DELETE_STUDENT", "STUDENTS", studentId, "Deleted student record: " + studentId);
+        return jsonSuccess("Student removed successfully");
+      }
     }
+    return jsonError("Student not found");
+  });
+}
+
+// BULK STUDENT REGISTRATION (High Performance Batch Insert)
+function handleBulkAddStudents(data, adminUser) {
+  var studentsList = data && data.students;
+  if (!studentsList || !Array.isArray(studentsList) || studentsList.length === 0) {
+    return jsonError("An array of students is required.");
   }
-  return jsonError("Student not found");
+
+  return withLock(function() {
+    var sheet = getSheet("STUDENTS");
+    if (!sheet) return jsonError("STUDENTS table missing");
+
+    var lastRow = sheet.getLastRow();
+    var existingSet = {};
+    if (lastRow > 1) {
+      var existRows = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
+      for (var e = 0; e < existRows.length; e++) {
+        var key = normalize(existRows[e][0]) + "|" + normalize(existRows[e][4]) + "|" + normalize(existRows[e][5]);
+        existingSet[key] = true;
+      }
+    }
+
+    var errors = [];
+    var newRows = [];
+    var batchKeys = {};
+    var now = new Date().toISOString();
+
+    for (var i = 0; i < studentsList.length; i++) {
+      var s = studentsList[i];
+      var rowNum = i + 1;
+      if (!s.roll_no || !s.student_name || !s.class || !s.section) {
+        errors.push("Row " + rowNum + ": Roll Number, Name, Class, and Section are mandatory.");
+        continue;
+      }
+
+      var key = normalize(s.roll_no) + "|" + normalize(s.class) + "|" + normalize(s.section);
+      if (batchKeys[key]) {
+        errors.push("Row " + rowNum + ": Duplicate Roll " + s.roll_no + " in " + s.class + " " + s.section + " within uploaded batch.");
+        continue;
+      }
+      if (existingSet[key]) {
+        errors.push("Row " + rowNum + ": Student with Roll " + s.roll_no + " already exists in " + s.class + " " + s.section + ".");
+        continue;
+      }
+
+      batchKeys[key] = true;
+      var sid = "STU-" + (Date.now() + i).toString().slice(-6);
+      newRows.push([
+        sid,
+        String(s.roll_no).trim(),
+        String(s.student_name).trim(),
+        String(s.father_name || "").trim(),
+        String(s.mother_name || "").trim(),
+        String(s.class).trim(),
+        String(s.section || "A").trim(),
+        String(s.mobile || "").trim(),
+        s.status || "ACTIVE",
+        now,
+        now
+      ]);
+    }
+
+    if (errors.length > 0) {
+      return jsonSuccess("Validation completed with errors. No records inserted.", {
+        inserted: 0,
+        skipped: 0,
+        failed: errors.length,
+        errors: errors
+      });
+    }
+
+    if (newRows.length > 0) {
+      sheet.getRange(lastRow + 1, 1, newRows.length, 11).setValues(newRows);
+      logActivityInternal(adminUser.admin_id, "BULK_ADD_STUDENTS", "STUDENTS", "BATCH", "Batch inserted " + newRows.length + " students");
+    }
+
+    return jsonSuccess("Batch students added successfully", {
+      inserted: newRows.length,
+      skipped: 0,
+      failed: 0,
+      errors: []
+    });
+  });
 }
 
 // RESULTS MANAGEMENT
 function handleGetAllResults(params) {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("RESULTS");
+  var sheet = getSheet("RESULTS");
   if (!sheet) return jsonSuccess("No results", []);
 
-  var rows = sheet.getDataRange().getValues();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No results", []);
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 16).getValues();
   var results = [];
   var filterClass = params && params.class ? normalize(params.class) : "";
   var filterExam = params && params.exam_name ? normalize(params.exam_name) : "";
 
-  for (var i = 1; i < rows.length; i++) {
+  for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
     var rClass = String(r[4]);
     var rExam = String(r[7]);
@@ -1226,201 +1642,404 @@ function handleAddResult(data, adminUser) {
     return jsonError("Student, Exam Name, and Subject Marks are required.");
   }
 
-  var ss = getSpreadsheet();
-  var resSheet = ss.getSheetByName("RESULTS");
-  var subSheet = ss.getSheetByName("RESULT_SUBJECTS");
-  if (!resSheet || !subSheet) return jsonError("Results tables missing");
-
-  var totalMarks = 0;
-  var obtainedMarks = 0;
-  var allPass = true;
-
-  for (var s = 0; s < data.subjects.length; s++) {
-    var sub = data.subjects[s];
-    var max = Number(sub.max_marks) || 100;
-    var obt = Number(sub.obtained_marks) || 0;
-    totalMarks += max;
-    obtainedMarks += obt;
-    if (max > 0 && (obt / max) * 100 < 33) {
-      allPass = false;
-    }
+  // Strict marks validation
+  var marksVal = validateSubjectMarks(data.subjects);
+  if (!marksVal.valid) {
+    return jsonError(marksVal.error);
   }
 
-  var percentage = totalMarks > 0 ? Math.round(((obtainedMarks / totalMarks) * 100) * 100) / 100 : 0;
-  var grade = computeGrade(percentage);
-  var resultStatus = allPass && percentage >= 33 ? "PASS" : "FAIL";
+  var sessionVal = data.academic_session ? String(data.academic_session).trim() : getActiveAcademicSession();
 
-  var resultId = "RES-" + new Date().getTime().toString().slice(-7);
-  var now = new Date().toISOString();
+  return withLock(function() {
+    var resSheet = getSheet("RESULTS");
+    var subSheet = getSheet("RESULT_SUBJECTS");
+    if (!resSheet || !subSheet) return jsonError("Results tables missing");
 
-  var resultRow = [
-    resultId,
-    data.student_id,
-    data.roll_no,
-    data.student_name,
-    data.class,
-    data.section,
-    data.academic_session || "2024-2025",
-    data.exam_name,
-    totalMarks,
-    obtainedMarks,
-    percentage,
-    grade,
-    resultStatus,
-    data.published !== undefined ? data.published : true,
-    now,
-    now
-  ];
+    // Duplicate result protection
+    var dupCheck = checkDuplicateResult(resSheet, data.student_id, data.roll_no, data.class, sessionVal, data.exam_name, null);
+    if (dupCheck.isDuplicate) {
+      return jsonError("Duplicate result: A result already exists for " + data.student_name + " in " + data.exam_name + " (" + sessionVal + ").");
+    }
 
-  resSheet.appendRow(resultRow);
+    var totalMarks = 0;
+    var obtainedMarks = 0;
+    var allPass = true;
 
-  for (var j = 0; j < data.subjects.length; j++) {
-    var sb = data.subjects[j];
-    var sMax = Number(sb.max_marks) || 100;
-    var sObt = Number(sb.obtained_marks) || 0;
-    var sPct = sMax > 0 ? (sObt / sMax) * 100 : 0;
-    var sGrade = computeGrade(sPct);
-    var sStatus = sPct >= 33 ? "PASS" : "FAIL";
+    for (var s = 0; s < data.subjects.length; s++) {
+      var sub = data.subjects[s];
+      var max = Number(sub.max_marks);
+      var obt = Number(sub.obtained_marks);
+      totalMarks += max;
+      obtainedMarks += obt;
+      if ((obt / max) * 100 < 33) {
+        allPass = false;
+      }
+    }
 
-    subSheet.appendRow([
+    var percentage = totalMarks > 0 ? Math.round(((obtainedMarks / totalMarks) * 100) * 100) / 100 : 0;
+    var grade = computeGrade(percentage);
+    var resultStatus = (allPass && percentage >= 33) ? "PASS" : "FAIL";
+
+    var resultId = "RES-" + new Date().getTime().toString().slice(-7);
+    var now = new Date().toISOString();
+
+    var resultRow = [
       resultId,
       data.student_id,
       data.roll_no,
-      sb.subject,
-      sMax,
-      sObt,
-      sGrade,
-      sStatus
-    ]);
-  }
+      data.student_name,
+      data.class,
+      data.section,
+      sessionVal,
+      data.exam_name,
+      totalMarks,
+      obtainedMarks,
+      percentage,
+      grade,
+      resultStatus,
+      data.published !== undefined ? Boolean(data.published) : true,
+      now,
+      now
+    ];
 
-  logActivityInternal(ss, adminUser.admin_id, "ADD_RESULT", "RESULTS", resultId, "Created result for " + data.student_name + " (" + percentage + "% - " + grade + ")");
-  return jsonSuccess("Result created successfully", { result_id: resultId, percentage: percentage, grade: grade, result_status: resultStatus });
+    resSheet.appendRow(resultRow);
+
+    // Batch insert subjects
+    var subjectRows = [];
+    for (var j = 0; j < data.subjects.length; j++) {
+      var sb = data.subjects[j];
+      var sMax = Number(sb.max_marks);
+      var sObt = Number(sb.obtained_marks);
+      var sPct = (sObt / sMax) * 100;
+      var sGrade = computeGrade(sPct);
+      var sStatus = sPct >= 33 ? "PASS" : "FAIL";
+
+      subjectRows.push([
+        resultId,
+        data.student_id,
+        data.roll_no,
+        String(sb.subject).trim(),
+        sMax,
+        sObt,
+        sGrade,
+        sStatus
+      ]);
+    }
+
+    if (subjectRows.length > 0) {
+      subSheet.getRange(subSheet.getLastRow() + 1, 1, subjectRows.length, 8).setValues(subjectRows);
+    }
+
+    logActivityInternal(adminUser.admin_id, "ADD_RESULT", "RESULTS", resultId, "Created result for " + data.student_name + " (" + percentage + "% - " + grade + ")");
+    return jsonSuccess("Result created successfully", {
+      result_id: resultId,
+      percentage: percentage,
+      grade: grade,
+      result_status: resultStatus
+    });
+  });
 }
 
 function handleUpdateResult(data, adminUser) {
   if (!data.result_id || !data.subjects) return jsonError("result_id and subjects required");
 
-  var ss = getSpreadsheet();
-  var resSheet = ss.getSheetByName("RESULTS");
-  var subSheet = ss.getSheetByName("RESULT_SUBJECTS");
-  if (!resSheet || !subSheet) return jsonError("Tables missing");
+  var marksVal = validateSubjectMarks(data.subjects);
+  if (!marksVal.valid) {
+    return jsonError(marksVal.error);
+  }
 
-  var resRows = resSheet.getDataRange().getValues();
-  var rowIndex = -1;
-  for (var i = 1; i < resRows.length; i++) {
-    if (String(resRows[i][0]) === data.result_id) {
-      rowIndex = i + 1;
-      break;
+  var sessionVal = data.academic_session ? String(data.academic_session).trim() : getActiveAcademicSession();
+
+  return withLock(function() {
+    var resSheet = getSheet("RESULTS");
+    var subSheet = getSheet("RESULT_SUBJECTS");
+    if (!resSheet || !subSheet) return jsonError("Tables missing");
+
+    var lastResRow = resSheet.getLastRow();
+    if (lastResRow <= 1) return jsonError("Result not found");
+
+    var idCol = resSheet.getRange(2, 1, lastResRow - 1, 1).getValues();
+    var rowIndex = -1;
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === data.result_id) {
+        rowIndex = i + 2;
+        break;
+      }
     }
-  }
-  if (rowIndex === -1) return jsonError("Result not found");
+    if (rowIndex === -1) return jsonError("Result not found");
 
-  var totalMarks = 0;
-  var obtainedMarks = 0;
-  var allPass = true;
-
-  for (var s = 0; s < data.subjects.length; s++) {
-    var sub = data.subjects[s];
-    var max = Number(sub.max_marks) || 100;
-    var obt = Number(sub.obtained_marks) || 0;
-    totalMarks += max;
-    obtainedMarks += obt;
-    if (max > 0 && (obt / max) * 100 < 33) {
-      allPass = false;
+    // Prevent duplicate result with OTHER records
+    var dupCheck = checkDuplicateResult(resSheet, data.student_id, data.roll_no, data.class, sessionVal, data.exam_name, data.result_id);
+    if (dupCheck.isDuplicate) {
+      return jsonError("Duplicate conflict: Another result already exists for this student in " + data.exam_name + " (" + sessionVal + ").");
     }
-  }
 
-  var percentage = totalMarks > 0 ? Math.round(((obtainedMarks / totalMarks) * 100) * 100) / 100 : 0;
-  var grade = computeGrade(percentage);
-  var resultStatus = allPass && percentage >= 33 ? "PASS" : "FAIL";
-  var now = new Date().toISOString();
+    var totalMarks = 0;
+    var obtainedMarks = 0;
+    var allPass = true;
 
-  resSheet.getRange(rowIndex, 9).setValue(totalMarks);
-  resSheet.getRange(rowIndex, 10).setValue(obtainedMarks);
-  resSheet.getRange(rowIndex, 11).setValue(percentage);
-  resSheet.getRange(rowIndex, 12).setValue(grade);
-  resSheet.getRange(rowIndex, 13).setValue(resultStatus);
-  if (data.published !== undefined) {
-    resSheet.getRange(rowIndex, 14).setValue(data.published);
-  }
-  resSheet.getRange(rowIndex, 16).setValue(now);
-
-  var subRows = subSheet.getDataRange().getValues();
-  for (var k = subRows.length - 1; k >= 1; k--) {
-    if (String(subRows[k][0]) === data.result_id) {
-      subSheet.deleteRow(k + 1);
+    for (var s = 0; s < data.subjects.length; s++) {
+      var sub = data.subjects[s];
+      var max = Number(sub.max_marks);
+      var obt = Number(sub.obtained_marks);
+      totalMarks += max;
+      obtainedMarks += obt;
+      if ((obt / max) * 100 < 33) {
+        allPass = false;
+      }
     }
-  }
 
-  for (var m = 0; m < data.subjects.length; m++) {
-    var sItem = data.subjects[m];
-    var mMax = Number(sItem.max_marks) || 100;
-    var mObt = Number(sItem.obtained_marks) || 0;
-    var mPct = mMax > 0 ? (mObt / mMax) * 100 : 0;
-    subSheet.appendRow([
-      data.result_id,
-      data.student_id,
-      data.roll_no,
-      sItem.subject,
-      mMax,
-      mObt,
-      computeGrade(mPct),
-      mPct >= 33 ? "PASS" : "FAIL"
-    ]);
-  }
+    var percentage = totalMarks > 0 ? Math.round(((obtainedMarks / totalMarks) * 100) * 100) / 100 : 0;
+    var grade = computeGrade(percentage);
+    var resultStatus = (allPass && percentage >= 33) ? "PASS" : "FAIL";
+    var now = new Date().toISOString();
 
-  logActivityInternal(ss, adminUser.admin_id, "UPDATE_RESULT", "RESULTS", data.result_id, "Updated result ID " + data.result_id);
-  return jsonSuccess("Result updated successfully");
+    var existingCreatedAt = resSheet.getRange(rowIndex, 15).getValue() || now;
+    var pubVal = data.published !== undefined ? Boolean(data.published) : resSheet.getRange(rowIndex, 14).getValue();
+
+    // Single batch update for RESULTS row (columns 7 to 16)
+    resSheet.getRange(rowIndex, 7, 1, 10).setValues([[
+      sessionVal,
+      data.exam_name,
+      totalMarks,
+      obtainedMarks,
+      percentage,
+      grade,
+      resultStatus,
+      pubVal,
+      existingCreatedAt,
+      now
+    ]]);
+
+    // Clean up and batch replace subjects
+    var lastSubRow = subSheet.getLastRow();
+    if (lastSubRow > 1) {
+      var subIds = subSheet.getRange(2, 1, lastSubRow - 1, 1).getValues();
+      for (var k = subIds.length - 1; k >= 0; k--) {
+        if (String(subIds[k][0]) === data.result_id) {
+          subSheet.deleteRow(k + 2);
+        }
+      }
+    }
+
+    var subjectRows = [];
+    for (var m = 0; m < data.subjects.length; m++) {
+      var sItem = data.subjects[m];
+      var mMax = Number(sItem.max_marks);
+      var mObt = Number(sItem.obtained_marks);
+      var mPct = (mObt / mMax) * 100;
+      subjectRows.push([
+        data.result_id,
+        data.student_id,
+        data.roll_no,
+        String(sItem.subject).trim(),
+        mMax,
+        mObt,
+        computeGrade(mPct),
+        mPct >= 33 ? "PASS" : "FAIL"
+      ]);
+    }
+
+    if (subjectRows.length > 0) {
+      subSheet.getRange(subSheet.getLastRow() + 1, 1, subjectRows.length, 8).setValues(subjectRows);
+    }
+
+    logActivityInternal(adminUser.admin_id, "UPDATE_RESULT", "RESULTS", data.result_id, "Updated result ID " + data.result_id);
+    return jsonSuccess("Result updated successfully");
+  });
 }
 
 function handleDeleteResult(resultId, adminUser) {
   if (!resultId) return jsonError("result_id required");
 
-  var ss = getSpreadsheet();
-  var resSheet = ss.getSheetByName("RESULTS");
-  var subSheet = ss.getSheetByName("RESULT_SUBJECTS");
+  return withLock(function() {
+    var resSheet = getSheet("RESULTS");
+    var subSheet = getSheet("RESULT_SUBJECTS");
 
-  if (resSheet) {
-    var rows = resSheet.getDataRange().getValues();
-    for (var i = 1; i < rows.length; i++) {
-      if (String(rows[i][0]) === resultId) {
-        resSheet.deleteRow(i + 1);
-        break;
+    if (resSheet) {
+      var lastResRow = resSheet.getLastRow();
+      if (lastResRow > 1) {
+        var idCol = resSheet.getRange(2, 1, lastResRow - 1, 1).getValues();
+        for (var i = 0; i < idCol.length; i++) {
+          if (String(idCol[i][0]) === resultId) {
+            resSheet.deleteRow(i + 2);
+            break;
+          }
+        }
       }
     }
-  }
 
-  if (subSheet) {
-    var subRows = subSheet.getDataRange().getValues();
-    for (var j = subRows.length - 1; j >= 1; j--) {
-      if (String(subRows[j][0]) === resultId) {
-        subSheet.deleteRow(j + 1);
+    if (subSheet) {
+      var lastSubRow = subSheet.getLastRow();
+      if (lastSubRow > 1) {
+        var subIds = subSheet.getRange(2, 1, lastSubRow - 1, 1).getValues();
+        for (var j = subIds.length - 1; j >= 0; j--) {
+          if (String(subIds[j][0]) === resultId) {
+            subSheet.deleteRow(j + 2);
+          }
+        }
       }
     }
-  }
 
-  logActivityInternal(ss, adminUser.admin_id, "DELETE_RESULT", "RESULTS", resultId, "Deleted result ID " + resultId);
-  return jsonSuccess("Result deleted successfully");
+    logActivityInternal(adminUser.admin_id, "DELETE_RESULT", "RESULTS", resultId, "Deleted result ID " + resultId);
+    return jsonSuccess("Result deleted successfully");
+  });
 }
 
 function handlePublishResult(resultId, published, adminUser) {
-  var ss = getSpreadsheet();
-  var resSheet = ss.getSheetByName("RESULTS");
-  if (!resSheet) return jsonError("RESULTS table missing");
+  if (!resultId) return jsonError("result_id is required");
 
-  var rows = resSheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === resultId) {
-      resSheet.getRange(i + 1, 14).setValue(published);
-      resSheet.getRange(i + 1, 16).setValue(new Date().toISOString());
-      
-      var actionStr = published ? "PUBLISH_RESULT" : "UNPUBLISH_RESULT";
-      logActivityInternal(ss, adminUser.admin_id, actionStr, "RESULTS", resultId, (published ? "Published" : "Unpublished") + " result ID " + resultId);
-      return jsonSuccess("Result publication status updated", { published: published });
+  return withLock(function() {
+    var resSheet = getSheet("RESULTS");
+    if (!resSheet) return jsonError("RESULTS table missing");
+
+    var lastRow = resSheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Result not found");
+
+    var idCol = resSheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === resultId) {
+        var rowIndex = i + 2;
+        resSheet.getRange(rowIndex, 14).setValue(Boolean(published));
+        resSheet.getRange(rowIndex, 16).setValue(new Date().toISOString());
+        
+        var actionStr = published ? "PUBLISH_RESULT" : "UNPUBLISH_RESULT";
+        logActivityInternal(adminUser.admin_id, actionStr, "RESULTS", resultId, (published ? "Published" : "Unpublished") + " result ID " + resultId);
+        return jsonSuccess("Result publication status updated", { published: Boolean(published) });
+      }
     }
+    return jsonError("Result not found");
+  });
+}
+
+// BULK RESULT ENTRY
+function handleBulkAddResults(data, adminUser) {
+  var resultsList = data && data.results;
+  if (!resultsList || !Array.isArray(resultsList) || resultsList.length === 0) {
+    return jsonError("An array of results is required.");
   }
-  return jsonError("Result not found");
+
+  return withLock(function() {
+    var resSheet = getSheet("RESULTS");
+    var subSheet = getSheet("RESULT_SUBJECTS");
+    if (!resSheet || !subSheet) return jsonError("Results tables missing");
+
+    var errors = [];
+    var newResultRows = [];
+    var newSubjectRows = [];
+    var now = new Date().toISOString();
+    var defaultSession = getActiveAcademicSession();
+
+    // Check existing results
+    var existingSet = {};
+    var lastResRow = resSheet.getLastRow();
+    if (lastResRow > 1) {
+      var existRows = resSheet.getRange(2, 2, lastResRow - 1, 7).getValues();
+      for (var e = 0; e < existRows.length; e++) {
+        var k1 = normalize(existRows[e][0]) + "|" + normalize(existRows[e][5]) + "|" + normalize(existRows[e][6]);
+        existingSet[k1] = true;
+      }
+    }
+
+    for (var i = 0; i < resultsList.length; i++) {
+      var r = resultsList[i];
+      var rowNum = i + 1;
+      if (!r.student_id || !r.exam_name || !r.subjects || !r.subjects.length) {
+        errors.push("Row " + rowNum + ": Student ID, Exam Name, and Subjects are required.");
+        continue;
+      }
+
+      var marksVal = validateSubjectMarks(r.subjects);
+      if (!marksVal.valid) {
+        errors.push("Row " + rowNum + ": " + marksVal.error);
+        continue;
+      }
+
+      var sess = r.academic_session ? String(r.academic_session).trim() : defaultSession;
+      var dupKey = normalize(r.student_id) + "|" + normalize(sess) + "|" + normalize(r.exam_name);
+      if (existingSet[dupKey]) {
+        errors.push("Row " + rowNum + ": Result already exists for student " + r.student_id + " in " + r.exam_name + " (" + sess + ").");
+        continue;
+      }
+      existingSet[dupKey] = true;
+
+      var totalMarks = 0;
+      var obtainedMarks = 0;
+      var allPass = true;
+
+      for (var s = 0; s < r.subjects.length; s++) {
+        var sub = r.subjects[s];
+        var max = Number(sub.max_marks);
+        var obt = Number(sub.obtained_marks);
+        totalMarks += max;
+        obtainedMarks += obt;
+        if ((obt / max) * 100 < 33) allPass = false;
+      }
+
+      var percentage = totalMarks > 0 ? Math.round(((obtainedMarks / totalMarks) * 100) * 100) / 100 : 0;
+      var grade = computeGrade(percentage);
+      var resultStatus = (allPass && percentage >= 33) ? "PASS" : "FAIL";
+      var resId = "RES-" + (Date.now() + i).toString().slice(-7);
+
+      newResultRows.push([
+        resId,
+        r.student_id,
+        r.roll_no || "",
+        r.student_name || "",
+        r.class || "",
+        r.section || "",
+        sess,
+        r.exam_name,
+        totalMarks,
+        obtainedMarks,
+        percentage,
+        grade,
+        resultStatus,
+        r.published !== undefined ? Boolean(r.published) : true,
+        now,
+        now
+      ]);
+
+      for (var m = 0; m < r.subjects.length; m++) {
+        var sb = r.subjects[m];
+        var sMax = Number(sb.max_marks);
+        var sObt = Number(sb.obtained_marks);
+        var sPct = (sObt / sMax) * 100;
+        newSubjectRows.push([
+          resId,
+          r.student_id,
+          r.roll_no || "",
+          String(sb.subject).trim(),
+          sMax,
+          sObt,
+          computeGrade(sPct),
+          sPct >= 33 ? "PASS" : "FAIL"
+        ]);
+      }
+    }
+
+    if (errors.length > 0) {
+      return jsonSuccess("Validation completed with errors. No records inserted.", {
+        inserted: 0,
+        skipped: 0,
+        failed: errors.length,
+        errors: errors
+      });
+    }
+
+    if (newResultRows.length > 0) {
+      resSheet.getRange(lastResRow + 1, 1, newResultRows.length, 16).setValues(newResultRows);
+      subSheet.getRange(subSheet.getLastRow() + 1, 1, newSubjectRows.length, 8).setValues(newSubjectRows);
+      logActivityInternal(adminUser.admin_id, "BULK_ADD_RESULTS", "RESULTS", "BATCH", "Batch inserted " + newResultRows.length + " results");
+    }
+
+    return jsonSuccess("Batch results added successfully", {
+      inserted: newResultRows.length,
+      skipped: 0,
+      failed: 0,
+      errors: []
+    });
+  });
 }
 
 // TIMETABLE ADMIN
@@ -1433,91 +2052,115 @@ function handleAddTimetable(data, adminUser) {
     return jsonError("Class, Section, and Day are required");
   }
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("TIMETABLE");
-  if (!sheet) return jsonError("TIMETABLE table missing");
+  return withLock(function() {
+    var sheet = getSheet("TIMETABLE");
+    if (!sheet) return jsonError("TIMETABLE table missing");
 
-  var ttId = "TT-" + new Date().getTime().toString().slice(-6);
-  var now = new Date().toISOString();
+    var ttId = "TT-" + new Date().getTime().toString().slice(-6);
+    var now = new Date().toISOString();
+    var sessionVal = data.academic_session ? String(data.academic_session).trim() : getActiveAcademicSession();
 
-  sheet.appendRow([
-    ttId,
-    data.academic_session || "2024-2025",
-    data.class,
-    data.section,
-    data.day,
-    data.period_1 || "",
-    data.period_2 || "",
-    data.period_3 || "",
-    data.period_4 || "",
-    data.period_5 || "",
-    data.period_6 || "",
-    data.period_7 || "",
-    now
-  ]);
+    sheet.appendRow([
+      ttId,
+      sessionVal,
+      String(data.class).trim(),
+      String(data.section).trim(),
+      String(data.day).trim(),
+      data.period_1 || "",
+      data.period_2 || "",
+      data.period_3 || "",
+      data.period_4 || "",
+      data.period_5 || "",
+      data.period_6 || "",
+      data.period_7 || "",
+      now
+    ]);
 
-  logActivityInternal(ss, adminUser.admin_id, "ADD_TIMETABLE", "TIMETABLE", ttId, "Added timetable for " + data.class + " - " + data.section + " (" + data.day + ")");
-  return jsonSuccess("Timetable entry added successfully", { timetable_id: ttId });
+    clearCache("CACHE_TIMETABLE");
+    logActivityInternal(adminUser.admin_id, "ADD_TIMETABLE", "TIMETABLE", ttId, "Added timetable for " + data.class + " - " + data.section + " (" + data.day + ")");
+    return jsonSuccess("Timetable entry added successfully", { timetable_id: ttId });
+  });
 }
 
 function handleUpdateTimetable(data, adminUser) {
   if (!data.timetable_id) return jsonError("timetable_id required");
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("TIMETABLE");
-  if (!sheet) return jsonError("TIMETABLE table missing");
+  return withLock(function() {
+    var sheet = getSheet("TIMETABLE");
+    if (!sheet) return jsonError("TIMETABLE table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === data.timetable_id) {
-      var rowIndex = i + 1;
-      sheet.getRange(rowIndex, 2).setValue(data.academic_session || "2024-2025");
-      sheet.getRange(rowIndex, 3).setValue(data.class);
-      sheet.getRange(rowIndex, 4).setValue(data.section);
-      sheet.getRange(rowIndex, 5).setValue(data.day);
-      sheet.getRange(rowIndex, 6).setValue(data.period_1 || "");
-      sheet.getRange(rowIndex, 7).setValue(data.period_2 || "");
-      sheet.getRange(rowIndex, 8).setValue(data.period_3 || "");
-      sheet.getRange(rowIndex, 9).setValue(data.period_4 || "");
-      sheet.getRange(rowIndex, 10).setValue(data.period_5 || "");
-      sheet.getRange(rowIndex, 11).setValue(data.period_6 || "");
-      sheet.getRange(rowIndex, 12).setValue(data.period_7 || "");
-      sheet.getRange(rowIndex, 13).setValue(new Date().toISOString());
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Timetable entry not found");
 
-      logActivityInternal(ss, adminUser.admin_id, "UPDATE_TIMETABLE", "TIMETABLE", data.timetable_id, "Updated timetable: " + data.class + " " + data.section);
-      return jsonSuccess("Timetable updated successfully");
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    var rowIndex = -1;
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === data.timetable_id) {
+        rowIndex = i + 2;
+        break;
+      }
     }
-  }
-  return jsonError("Timetable entry not found");
+    if (rowIndex === -1) return jsonError("Timetable entry not found");
+
+    var sessionVal = data.academic_session ? String(data.academic_session).trim() : getActiveAcademicSession();
+    var now = new Date().toISOString();
+
+    // Batch update columns 2 to 13
+    sheet.getRange(rowIndex, 2, 1, 12).setValues([[
+      sessionVal,
+      String(data.class).trim(),
+      String(data.section).trim(),
+      String(data.day).trim(),
+      data.period_1 || "",
+      data.period_2 || "",
+      data.period_3 || "",
+      data.period_4 || "",
+      data.period_5 || "",
+      data.period_6 || "",
+      data.period_7 || "",
+      now
+    ]]);
+
+    clearCache("CACHE_TIMETABLE");
+    logActivityInternal(adminUser.admin_id, "UPDATE_TIMETABLE", "TIMETABLE", data.timetable_id, "Updated timetable: " + data.class + " " + data.section);
+    return jsonSuccess("Timetable updated successfully");
+  });
 }
 
 function handleDeleteTimetable(ttId, adminUser) {
   if (!ttId) return jsonError("timetable_id required");
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("TIMETABLE");
-  if (!sheet) return jsonError("TIMETABLE table missing");
+  return withLock(function() {
+    var sheet = getSheet("TIMETABLE");
+    if (!sheet) return jsonError("TIMETABLE table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === ttId) {
-      sheet.deleteRow(i + 1);
-      logActivityInternal(ss, adminUser.admin_id, "DELETE_TIMETABLE", "TIMETABLE", ttId, "Deleted timetable ID " + ttId);
-      return jsonSuccess("Timetable entry removed");
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Timetable entry not found");
+
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === ttId) {
+        sheet.deleteRow(i + 2);
+        clearCache("CACHE_TIMETABLE");
+        logActivityInternal(adminUser.admin_id, "DELETE_TIMETABLE", "TIMETABLE", ttId, "Deleted timetable ID " + ttId);
+        return jsonSuccess("Timetable entry removed");
+      }
     }
-  }
-  return jsonError("Timetable entry not found");
+    return jsonError("Timetable entry not found");
+  });
 }
 
 // NOTICES ADMIN
 function handleGetAllNotices() {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("NOTICES");
+  var sheet = getSheet("NOTICES");
   if (!sheet) return jsonSuccess("No notices", []);
 
-  var rows = sheet.getDataRange().getValues();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No notices", []);
+
+  var rows = sheet.getRange(2, 1, lastRow - 1, 9).getValues();
   var notices = [];
-  for (var i = 1; i < rows.length; i++) {
+  for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
     notices.push({
       notice_id: String(r[0]),
@@ -1541,85 +2184,110 @@ function handleAddNotice(data, adminUser) {
     return jsonError("Notice Title and Description are required");
   }
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("NOTICES");
-  if (!sheet) return jsonError("NOTICES table missing");
+  return withLock(function() {
+    var sheet = getSheet("NOTICES");
+    if (!sheet) return jsonError("NOTICES table missing");
 
-  var nId = "NOT-" + new Date().getTime().toString().slice(-6);
-  var now = new Date().toISOString();
-  var dateStr = data.notice_date || now.slice(0, 10);
+    var nId = "NOT-" + new Date().getTime().toString().slice(-6);
+    var now = new Date().toISOString();
+    var dateStr = data.notice_date ? String(data.notice_date).trim() : now.slice(0, 10);
 
-  sheet.appendRow([
-    nId,
-    data.title,
-    data.description,
-    dateStr,
-    data.important !== undefined ? data.important : false,
-    data.attachment_url || "",
-    data.published !== undefined ? data.published : true,
-    now,
-    now
-  ]);
+    sheet.appendRow([
+      nId,
+      String(data.title).trim(),
+      String(data.description).trim(),
+      dateStr,
+      data.important !== undefined ? Boolean(data.important) : false,
+      String(data.attachment_url || "").trim(),
+      data.published !== undefined ? Boolean(data.published) : true,
+      now,
+      now
+    ]);
 
-  logActivityInternal(ss, adminUser.admin_id, "ADD_NOTICE", "NOTICES", nId, "Added notice: " + data.title);
-  return jsonSuccess("Notice published successfully", { notice_id: nId });
+    clearCache("CACHE_PUBLIC_NOTICES");
+    logActivityInternal(adminUser.admin_id, "ADD_NOTICE", "NOTICES", nId, "Added notice: " + data.title);
+    return jsonSuccess("Notice published successfully", { notice_id: nId });
+  });
 }
 
 function handleUpdateNotice(data, adminUser) {
   if (!data.notice_id) return jsonError("notice_id required");
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("NOTICES");
-  if (!sheet) return jsonError("NOTICES table missing");
+  return withLock(function() {
+    var sheet = getSheet("NOTICES");
+    if (!sheet) return jsonError("NOTICES table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === data.notice_id) {
-      var rowIndex = i + 1;
-      sheet.getRange(rowIndex, 2).setValue(data.title);
-      sheet.getRange(rowIndex, 3).setValue(data.description);
-      sheet.getRange(rowIndex, 4).setValue(data.notice_date);
-      sheet.getRange(rowIndex, 5).setValue(data.important !== undefined ? data.important : false);
-      sheet.getRange(rowIndex, 6).setValue(data.attachment_url || "");
-      sheet.getRange(rowIndex, 7).setValue(data.published !== undefined ? data.published : true);
-      sheet.getRange(rowIndex, 9).setValue(new Date().toISOString());
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Notice not found");
 
-      logActivityInternal(ss, adminUser.admin_id, "UPDATE_NOTICE", "NOTICES", data.notice_id, "Updated notice: " + data.title);
-      return jsonSuccess("Notice updated successfully");
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    var rowIndex = -1;
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === data.notice_id) {
+        rowIndex = i + 2;
+        break;
+      }
     }
-  }
-  return jsonError("Notice not found");
+    if (rowIndex === -1) return jsonError("Notice not found");
+
+    var now = new Date().toISOString();
+    var existingCreatedAt = sheet.getRange(rowIndex, 8).getValue() || now;
+    var dateStr = data.notice_date ? String(data.notice_date).trim() : now.slice(0, 10);
+
+    // Batch update row
+    sheet.getRange(rowIndex, 2, 1, 8).setValues([[
+      String(data.title).trim(),
+      String(data.description).trim(),
+      dateStr,
+      data.important !== undefined ? Boolean(data.important) : false,
+      String(data.attachment_url || "").trim(),
+      data.published !== undefined ? Boolean(data.published) : true,
+      existingCreatedAt,
+      now
+    ]]);
+
+    clearCache("CACHE_PUBLIC_NOTICES");
+    logActivityInternal(adminUser.admin_id, "UPDATE_NOTICE", "NOTICES", data.notice_id, "Updated notice: " + data.title);
+    return jsonSuccess("Notice updated successfully");
+  });
 }
 
 function handleDeleteNotice(noticeId, adminUser) {
   if (!noticeId) return jsonError("notice_id required");
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("NOTICES");
-  if (!sheet) return jsonError("NOTICES table missing");
+  return withLock(function() {
+    var sheet = getSheet("NOTICES");
+    if (!sheet) return jsonError("NOTICES table missing");
 
-  var rows = sheet.getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === noticeId) {
-      sheet.deleteRow(i + 1);
-      logActivityInternal(ss, adminUser.admin_id, "DELETE_NOTICE", "NOTICES", noticeId, "Deleted notice ID " + noticeId);
-      return jsonSuccess("Notice deleted successfully");
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return jsonError("Notice not found");
+
+    var idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === noticeId) {
+        sheet.deleteRow(i + 2);
+        clearCache("CACHE_PUBLIC_NOTICES");
+        logActivityInternal(adminUser.admin_id, "DELETE_NOTICE", "NOTICES", noticeId, "Deleted notice ID " + noticeId);
+        return jsonSuccess("Notice deleted successfully");
+      }
     }
-  }
-  return jsonError("Notice not found");
+    return jsonError("Notice not found");
+  });
 }
 
 // ACTIVITY LOG
 function handleGetActivityLogs() {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName("ACTIVITY_LOG");
+  var sheet = getSheet("ACTIVITY_LOG");
   if (!sheet) return jsonSuccess("No activity", []);
 
-  var rows = sheet.getDataRange().getValues();
-  var logs = [];
-  var limit = Math.max(1, rows.length - 100);
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return jsonSuccess("No activity", []);
 
-  for (var i = rows.length - 1; i >= limit; i--) {
+  var logCount = Math.min(100, lastRow - 1);
+  var rows = sheet.getRange(lastRow - logCount + 1, 1, logCount, 7).getValues();
+  var logs = [];
+
+  for (var i = rows.length - 1; i >= 0; i--) {
     var r = rows[i];
     logs.push({
       log_id: String(r[0]),
@@ -1635,9 +2303,10 @@ function handleGetActivityLogs() {
   return jsonSuccess("Activity logs retrieved", logs);
 }
 
-function logActivityInternal(ss, adminId, action, module, recordId, details) {
+// Never lets logging errors fail the primary operation
+function logActivityInternal(adminId, action, module, recordId, details) {
   try {
-    var sheet = ss.getSheetByName("ACTIVITY_LOG");
+    var sheet = getSheet("ACTIVITY_LOG");
     if (!sheet) return;
     var logId = "LOG-" + new Date().getTime().toString().slice(-6);
     var now = new Date().toISOString();
@@ -1645,11 +2314,163 @@ function logActivityInternal(ss, adminId, action, module, recordId, details) {
   } catch (e) {}
 }
 
+// SYSTEM BACKUP & RECOVERY
+function handleCreateBackup(adminUser) {
+  return withLock(function() {
+    var res = createSystemBackup();
+    if (res.success) {
+      logActivityInternal(adminUser.admin_id, "CREATE_BACKUP", "SETTINGS", "BACKUP", "Created database snapshot: " + res.backupName);
+    }
+    return res;
+  });
+}
+
+/**
+ * Creates an exact timestamped backup of the database spreadsheet.
+ * Can be run manually or set up as a time-driven trigger (e.g. weekly).
+ */
+function createSystemBackup() {
+  try {
+    var ss = getSpreadsheet();
+    var timestampStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "GMT", "yyyyMMdd_HHmmss");
+    var backupName = "BACKUP_" + ss.getName().replace(/\\s+/g, "_") + "_" + timestampStr;
+
+    // Try DriveApp file copy first
+    try {
+      var file = DriveApp.getFileById(ss.getId());
+      var backupFile = file.makeCopy(backupName);
+      return jsonSuccess("Backup created successfully in Google Drive", {
+        backupName: backupName,
+        backupUrl: backupFile.getUrl(),
+        timestamp: new Date().toISOString()
+      });
+    } catch (driveErr) {
+      // Fallback: If DriveApp permission isn't authorized, duplicate core sheets
+      var coreSheets = ["STUDENTS", "RESULTS", "RESULT_SUBJECTS", "SETTINGS"];
+      for (var s = 0; s < coreSheets.length; s++) {
+        var sh = ss.getSheetByName(coreSheets[s]);
+        if (sh) {
+          var bSheetName = "BK_" + coreSheets[s].slice(0, 5) + "_" + timestampStr.slice(-6);
+          sh.copyTo(ss).setName(bSheetName);
+        }
+      }
+      return jsonSuccess("Sheet snapshot created inside database spreadsheet", {
+        backupName: backupName,
+        backupUrl: ss.getUrl(),
+        timestamp: new Date().toISOString()
+      });
+    }
+  } catch (err) {
+    return jsonError("Backup failed: " + err.message);
+  }
+}
+
+/**
+ * Trigger-ready function for automated time-driven backups
+ */
+function scheduledSystemBackup() {
+  var result = createSystemBackup();
+  Logger.log("Scheduled Backup Result: " + JSON.stringify(result));
+}
+
 /**
  * ----------------------------------------------------------------------------
- * 4. HELPER UTILITIES
+ * 4. HELPER UTILITIES & DATA VALIDATIONS
  * ----------------------------------------------------------------------------
  */
+
+/**
+ * Strict validation of subject marks.
+ * Enforces positive max marks, non-negative obtained marks, and obtained <= max.
+ */
+function validateSubjectMarks(subjects) {
+  if (!subjects || !Array.isArray(subjects) || subjects.length === 0) {
+    return { valid: false, error: "At least one subject mark is required." };
+  }
+  for (var i = 0; i < subjects.length; i++) {
+    var s = subjects[i];
+    if (!s.subject || String(s.subject).trim() === "") {
+      return { valid: false, error: "Subject name cannot be empty." };
+    }
+    var max = Number(s.max_marks);
+    var obt = Number(s.obtained_marks);
+
+    if (isNaN(max) || !isFinite(max) || max <= 0) {
+      return { valid: false, error: "Maximum marks for '" + s.subject + "' must be a valid positive number." };
+    }
+    if (isNaN(obt) || !isFinite(obt) || obt < 0) {
+      return { valid: false, error: "Obtained marks for '" + s.subject + "' cannot be negative or invalid." };
+    }
+    if (obt > max) {
+      return { valid: false, error: "Invalid marks for '" + s.subject + "': Obtained marks (" + obt + ") cannot exceed maximum marks (" + max + ")." };
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Checks if a result already exists for the given student in the exam and session.
+ */
+function checkDuplicateResult(sheet, studentId, rollNo, className, session, examName, excludeResultId) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return { isDuplicate: false };
+
+  var normSid = studentId ? normalize(studentId) : "";
+  var normRoll = rollNo ? normalize(rollNo) : "";
+  var normClass = className ? normalize(className) : "";
+  var normSession = session ? normalize(session) : "";
+  var normExam = examName ? normalize(examName) : "";
+
+  // Read: result_id(1), student_id(2), roll_no(3), student_name(4), class(5), section(6), session(7), exam(8)
+  var rows = sheet.getRange(2, 1, lastRow - 1, 8).getValues();
+
+  for (var i = 0; i < rows.length; i++) {
+    var rId = String(rows[i][0]);
+    if (excludeResultId && rId === excludeResultId) continue;
+
+    var rSid = normalize(rows[i][1]);
+    var rRoll = normalize(rows[i][2]);
+    var rClass = normalize(rows[i][4]);
+    var rSession = normalize(rows[i][6]);
+    var rExam = normalize(rows[i][7]);
+
+    if (rSession === normSession && rExam === normExam) {
+      if ((normSid && rSid === normSid) || (normRoll && rRoll === normRoll && normClass && rClass === normClass)) {
+        return { isDuplicate: true, existingId: rId };
+      }
+    }
+  }
+  return { isDuplicate: false };
+}
+
+/**
+ * Checks if a student already exists with roll_no + class + section.
+ */
+function checkDuplicateStudent(sheet, rollNo, className, section, excludeStudentId) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return { isDuplicate: false };
+
+  var normRoll = normalize(rollNo);
+  var normClass = normalize(className);
+  var normSec = normalize(section || "A");
+
+  // Read: student_id(1), roll_no(2), student_name(3), father(4), mother(5), class(6), section(7)
+  var rows = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
+
+  for (var i = 0; i < rows.length; i++) {
+    var sId = String(rows[i][0]);
+    if (excludeStudentId && sId === excludeStudentId) continue;
+
+    var rRoll = normalize(rows[i][1]);
+    var rClass = normalize(rows[i][5]);
+    var rSec = normalize(rows[i][6] || "A");
+
+    if (rRoll === normRoll && rClass === normClass && rSec === normSec) {
+      return { isDuplicate: true, existingStudentId: sId };
+    }
+  }
+  return { isDuplicate: false };
+}
 
 function computeSha256(str) {
   try {
